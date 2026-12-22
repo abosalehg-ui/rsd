@@ -28,6 +28,32 @@ from app.collectors.rss_feeds import RSS_FEEDS  # noqa: E402
 TIMEOUT = 25.0
 CONCURRENCY = 6
 
+# ردود عابرة لا تعني أن الخلاصة ماتت: تقييد المعدّل (429) أو خلل مؤقت في الخادم.
+# مثال: Google News يردّ 429 أحيانًا على عناوين GitHub Actions حين تصله عدة
+# استعلامات دفعة واحدة، ثم يعود طبيعيًا في المحاولة التالية.
+RETRY_STATUSES = {429, 502, 503, 504}
+RETRY_DELAYS = (5.0, 15.0)   # مهلة الانتظار قبل كل إعادة محاولة (ثوانٍ)
+MAX_RETRY_AFTER = 30.0       # سقف لما يطلبه الخادم في ترويسة Retry-After
+
+
+def _retry_delay(response: httpx.Response, default: float) -> float:
+    """مدة الانتظار قبل إعادة المحاولة: Retry-After إن كانت رقمًا معقولًا، وإلا القيمة الافتراضية."""
+    value = response.headers.get("Retry-After", "").strip()
+    if value.isdigit():
+        return min(float(value), MAX_RETRY_AFTER)
+    return default
+
+
+async def fetch_with_retry(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    """يجلب الرابط ويعيد المحاولة عند الردود العابرة فقط؛ يعيد آخر رد مهما كان."""
+    response = await client.get(url)
+    for default_delay in RETRY_DELAYS:
+        if response.status_code not in RETRY_STATUSES:
+            break
+        await asyncio.sleep(_retry_delay(response, default_delay))
+        response = await client.get(url)
+    return response
+
 
 def all_feeds() -> list[tuple[str, str, str]]:
     feeds: list[tuple[str, str, str]] = []
@@ -41,7 +67,7 @@ def all_feeds() -> list[tuple[str, str, str]]:
 async def check(client: httpx.AsyncClient, sem: asyncio.Semaphore, collector: str, name: str, url: str) -> dict:
     async with sem:
         try:
-            response = await client.get(url)
+            response = await fetch_with_retry(client, url)
         except httpx.HTTPError as exc:
             return {"collector": collector, "name": name, "url": url, "ok": False, "detail": type(exc).__name__}
         if response.status_code != 200:
